@@ -1,0 +1,253 @@
+public with sharing class ShiftCalendarController {
+    
+    @AuraEnabled(cacheable=true)
+    public static List<Shift__c> getMonthlyShifts(Id staffId, Integer targetYear, Integer targetMonth) {
+        Date startDate = Date.newInstance(targetYear, targetMonth, 1);
+        Date endDate = startDate.addMonths(1).addDays(-1);
+
+        return [
+            SELECT Id, Date__c, Type__c, Staff__c 
+            FROM Shift__c 
+            WHERE Staff__c = :staffId 
+            AND Date__c >= :startDate 
+            AND Date__c <= :endDate
+            WITH USER_MODE
+        ];
+    }
+
+    @AuraEnabled
+    public static void saveShifts(List<Shift__c> shiftsToSave) {
+        try {
+            upsert as user shiftsToSave;
+        } catch (Exception e) {
+            AuraHandledException ex = new AuraHandledException(e.getMessage());
+            ex.setMessage(e.getMessage()); 
+            throw ex;
+        }
+    }
+}
+
+<template>
+    <lightning-card title="シフト作成" icon-name="custom:custom83">
+        <div class="slds-p-around_medium">
+            
+            <div class="slds-grid slds-wrap slds-gutters slds-m-bottom_medium slds-grid_vertical-align-end">
+                <div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-3 slds-m-bottom_small">
+                    <lightning-record-picker 
+                        label="スタッフ" 
+                        object-api-name="User" 
+                        value={selectedStaffId} 
+                        onchange={handleStaffChange}>
+                    </lightning-record-picker>
+                </div>
+                <div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-3 slds-m-bottom_small">
+                    <lightning-input type="month" label="対象年月" value={selectedMonthStr} onchange={handleMonthChange}></lightning-input>
+                </div>
+                <div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-3 slds-m-bottom_small">
+                    <lightning-button label="変更を保存" variant="brand" onclick={handleSave} class="slds-size_1-of-1" disabled={isSaveDisabled}></lightning-button>
+                </div>
+            </div>
+
+            <!-- 曜日ヘッダー -->
+            <div class="slds-grid slds-text-align_center slds-text-title_caps slds-m-bottom_x-small">
+                <div class="slds-col slds-size_1-of-7 slds-text-color_error">日</div>
+                <div class="slds-col slds-size_1-of-7">月</div>
+                <div class="slds-col slds-size_1-of-7">火</div>
+                <div class="slds-col slds-size_1-of-7">水</div>
+                <div class="slds-col slds-size_1-of-7">木</div>
+                <div class="slds-col slds-size_1-of-7">金</div>
+                <div class="slds-col slds-size_1-of-7 slds-text-color_brand">土</div>
+            </div>
+
+            <!-- カレンダーグリッド -->
+            <template if:true={calendarDays}>
+                <div class="slds-grid slds-wrap slds-border_top slds-border_left">
+                    <template for:each={calendarDays} for:item="day">
+                        <div key={day.key} class="slds-col slds-size_1-of-7 slds-border_right slds-border_bottom slds-p-around_xxx-small">
+                            
+                            <template if:true={day.isCurrentMonth}>
+                                <a href="javascript:void(0);" 
+                                   class={day.cssClass} 
+                                   data-date={day.dateStr} 
+                                   onclick={handleToggle}>
+                                    <div class="slds-text-body_small slds-text-color_weak">{day.dayNum}</div>
+                                    <div class="slds-text-title_bold slds-m-top_xxx-small">{day.shiftLabel}</div>
+                                </a>
+                            </template>
+                            
+                            <template if:false={day.isCurrentMonth}>
+                                <div class="slds-theme_shade slds-p-vertical_large"></div>
+                            </template>
+                            
+                        </div>
+                    </template>
+                </div>
+            </template>
+        </div>
+    </lightning-card>
+</template>
+
+import { LightningElement, track, wire } from 'lwc';
+import { ShowToastEvent } from 'lightning/platformShowToastEvent';
+import { refreshApex } from '@salesforce/apex';
+import getMonthlyShifts from '@salesforce/apex/ShiftCalendarController.getMonthlyShifts';
+import saveShifts from '@salesforce/apex/ShiftCalendarController.saveShifts';
+
+const SHIFT_TYPES = { OFF: '休み', MORNING: '早番', LATE: '遅番' };
+
+export default class ShiftCalendar extends LightningElement {
+    selectedStaffId;
+    @track selectedMonthStr;
+    
+    targetYear;
+    targetMonth;
+    @track calendarDays = [];
+    isSaveDisabled = true;
+
+    modifiedShifts = new Map();
+    wiredShiftsResult; 
+
+    connectedCallback() {
+        const today = new Date();
+        this.targetYear = today.getFullYear();
+        this.targetMonth = today.getMonth() + 1;
+        this.selectedMonthStr = `${this.targetYear}-${String(this.targetMonth).padStart(2, '0')}`;
+    }
+
+    handleStaffChange(e) { 
+        this.selectedStaffId = e.detail.recordId; 
+    }
+    
+    handleMonthChange(e) { 
+        this.selectedMonthStr = e.target.value; 
+        const [yearStr, monthStr] = this.selectedMonthStr.split('-');
+        this.targetYear = Number(yearStr);
+        this.targetMonth = Number(monthStr);
+    }
+
+    @wire(getMonthlyShifts, { 
+        staffId: '$selectedStaffId', 
+        targetYear: '$targetYear', 
+        targetMonth: '$targetMonth' 
+    })
+    wiredShifts(result) {
+        this.wiredShiftsResult = result;
+        const { data, error } = result;
+        
+        if (data) {
+            this.modifiedShifts.clear();
+            this.isSaveDisabled = true;
+            const originalShiftsMap = new Map(data.map(s => [s.Date__c, s]));
+            
+            if (this.targetYear && this.targetMonth) {
+                this.generateCalendar(this.targetYear, this.targetMonth, originalShiftsMap);
+            }
+        } else if (error) {
+            this.showToast('エラー', error.body?.message || '取得に失敗しました。', 'error');
+            this.calendarDays = [];
+        }
+    }
+
+    generateCalendar(year, month, originalShiftsMap) {
+        let days = [];
+        const firstDay = new Date(year, month - 1, 1);
+        const lastDay = new Date(year, month, 0);
+        
+        for (let i = 0; i < firstDay.getDay(); i++) {
+            days.push({ key: 'prev-' + i, isCurrentMonth: false });
+        }
+
+        for (let d = 1; d <= lastDay.getDate(); d++) {
+            let m = String(month).padStart(2, '0');
+            let day = String(d).padStart(2, '0');
+            const dateStr = `${year}-${m}-${day}`;
+
+            let shiftType = SHIFT_TYPES.OFF;
+            let shiftId = null;
+
+            if (originalShiftsMap.has(dateStr)) {
+                const existingShift = originalShiftsMap.get(dateStr);
+                shiftType = existingShift.Type__c;
+                shiftId = existingShift.Id;
+            }
+
+            days.push({
+                key: dateStr,
+                dateStr: dateStr,
+                dayNum: d,
+                isCurrentMonth: true,
+                shiftId: shiftId,
+                type: shiftType,
+                shiftLabel: this.getShiftLabel(shiftType),
+                cssClass: this.getCellClass(shiftType)
+            });
+        }
+
+        const totalCells = Math.ceil(days.length / 7) * 7;
+        const remaining = totalCells - days.length;
+        for (let i = 0; i < remaining; i++) {
+            days.push({ key: 'next-' + i, isCurrentMonth: false });
+        }
+
+        this.calendarDays = days;
+    }
+
+    handleToggle(event) {
+        event.preventDefault();
+        const dateStr = event.currentTarget.dataset.date;
+        let dayObj = this.calendarDays.find(d => d.dateStr === dateStr);
+
+        if (dayObj) {
+            if (dayObj.type === SHIFT_TYPES.OFF) dayObj.type = SHIFT_TYPES.MORNING;
+            else if (dayObj.type === SHIFT_TYPES.MORNING) dayObj.type = SHIFT_TYPES.LATE;
+            else dayObj.type = SHIFT_TYPES.OFF;
+
+            dayObj.shiftLabel = this.getShiftLabel(dayObj.type);
+            dayObj.cssClass = this.getCellClass(dayObj.type);
+
+            this.modifiedShifts.set(dateStr, {
+                sobjectType: 'Shift__c',
+                Id: dayObj.shiftId,
+                Staff__c: this.selectedStaffId,
+                Date__c: dateStr,
+                Type__c: dayObj.type
+            });
+
+            this.isSaveDisabled = false;
+            this.calendarDays = [...this.calendarDays];
+        }
+    }
+
+    async handleSave() {
+        try {
+            await saveShifts({ shiftsToSave: [...this.modifiedShifts.values()] });
+            this.showToast('成功', 'シフトを保存しました。', 'success');
+            await refreshApex(this.wiredShiftsResult); 
+        } catch (error) {
+            this.showToast('エラー', error.body?.message || '保存に失敗しました。', 'error');
+        }
+    }
+
+    getShiftLabel(type) {
+        if (type === SHIFT_TYPES.MORNING) return '☀️ 早番';
+        if (type === SHIFT_TYPES.LATE) return '🌙 遅番';
+        return '× 休み';
+    }
+
+    getCellClass(type) {
+        let baseClass = 'slds-box slds-box_link slds-text-link_reset slds-show slds-text-align_center slds-p-around_x-small ';
+        if (type === SHIFT_TYPES.MORNING) return baseClass + 'slds-theme_warning';
+        if (type === SHIFT_TYPES.LATE) return baseClass + 'slds-theme_brand';
+        return baseClass + 'slds-theme_default';
+    }
+
+    showToast(title, message, variant) {
+        this.dispatchEvent(new ShowToastEvent({ title, message, variant }));
+    }
+}
+
+
+
+
+
+

@@ -1,0 +1,304 @@
+public with sharing class ReservationController {
+
+    public class SlotWrapper {
+        @AuraEnabled public String timeLabel;
+        @AuraEnabled public Time startTime;
+        @AuraEnabled public Boolean isAvailable;
+        @AuraEnabled public List<Map<String, String>> availableRooms;
+    }
+
+    @AuraEnabled
+    public static List<SlotWrapper> getAvailableSlots(Id trainerId, Date targetDate, Id storeId) {
+        List<SlotWrapper> slots = new List<SlotWrapper>();
+        
+        // 1. 月曜定休チェック
+        Datetime dt = Datetime.newInstance(targetDate, Time.newInstance(0, 0, 0, 0));
+        if (dt.format('E') == 'Mon') return slots;
+
+        // 2. 祝日判定（公開カレンダー利用）
+        Boolean isHoliday = false;
+        List<Calendar> pubCalendars = [SELECT Id FROM Calendar WHERE Name = '日本の祝日' LIMIT 1];
+        if (!pubCalendars.isEmpty()) {
+            Integer holidayCount = [SELECT COUNT() FROM Event WHERE OwnerId = :pubCalendars[0].Id AND DAY_ONLY(StartDateTime) = :targetDate];
+            if (holidayCount > 0) isHoliday = true;
+        }
+
+        // 3. メタデータ取得条件（平日 or 土日祝）
+        String dayType = (dt.format('E') == 'Sat' || dt.format('E') == 'Sun' || isHoliday) ? '土日祝' : '平日';
+        
+        // トレーナーのシフト取得
+        List<Shift__c> shifts = [SELECT Type__c FROM Shift__c WHERE OwnerId = :trainerId AND Date__c = :targetDate LIMIT 1];
+        if (shifts.isEmpty() || shifts[0].Type__c == '休み') return slots;
+
+        // カスタムメタデータから開始・終了時間取得
+        List<ShiftTimeSetting__mdt> settings = [SELECT StartTime__c, EndTime__c FROM ShiftTimeSetting__mdt WHERE DayType__c = :dayType AND ShiftType__c = :shifts[0].Type__c LIMIT 1];
+        if (settings.isEmpty()) return slots;
+        ShiftTimeSetting__mdt setting = settings[0];
+
+        // 4. 空き枠判定
+        List<Room__c> allRooms = [SELECT Id, Name FROM Room__c WHERE Store__c = :storeId];
+        List<Event> existingEvents = [SELECT StartDateTime, EndDateTime, OwnerId, Room__c FROM Event WHERE DAY_ONLY(StartDateTime) = :targetDate];
+
+        Time currentSlotTime = setting.StartTime__c;
+        while (currentSlotTime < setting.EndTime__c) {
+            SlotWrapper slot = new SlotWrapper();
+            slot.timeLabel = String.valueOf(currentSlotTime).substring(0, 5);
+            slot.startTime = currentSlotTime;
+            slot.availableRooms = new List<Map<String, String>>();
+            
+            Datetime sDt = Datetime.newInstance(targetDate, currentSlotTime);
+            Datetime eDt = sDt.addMinutes(50);
+            
+            Boolean trainerBooked = false;
+            Set<Id> bookedRoomIds = new Set<Id>();
+            
+            for (Event ev : existingEvents) {
+                if (ev.StartDateTime < eDt && ev.EndDateTime > sDt) {
+                    if (ev.OwnerId == trainerId) trainerBooked = true;
+                    if (ev.Room__c != null) bookedRoomIds.add(ev.Room__c);
+                }
+            }
+            
+            for (Room__c r : allRooms) {
+                if (!bookedRoomIds.contains(r.Id)) {
+                    slot.availableRooms.add(new Map<String, String>{'label' => r.Name, 'value' => r.Id});
+                }
+            }
+            
+            slot.isAvailable = !trainerBooked && !slot.availableRooms.isEmpty();
+            slots.add(slot);
+            currentSlotTime = currentSlotTime.addMinutes(60);
+        }
+        return slots;
+    }
+
+    @AuraEnabled
+    public static void createReservation(Id accountId, Id trainerId, Id roomId, Date targetDate, Time startTime) {
+        Datetime startDT = Datetime.newInstance(targetDate, startTime);
+        insert new Event(
+            WhoId = accountId, 
+            OwnerId = trainerId, 
+            Room__c = roomId, 
+            StartDateTime = startDT, 
+            EndDateTime = startDT.addMinutes(50), 
+            Subject = 'パーソナルトレーニング'
+        );
+    }
+}
+
+
+<template>
+    <lightning-card title="次回の予約枠を確保" icon-name="standard:event">
+        <div class="slds-p-around_medium">
+            
+            <div class="slds-grid slds-wrap slds-gutters">
+                <!-- 取引先名・店舗 (Read Only) -->
+                <div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-2 slds-m-bottom_small">
+                    <lightning-input label="会員名" value={accountName} readonly></lightning-input>
+                </div>
+                <div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-2 slds-m-bottom_small">
+                    <lightning-input label="所属店舗" value={storeName} readonly></lightning-input>
+                </div>
+                
+                <!-- 日付選択 -->
+                <div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-2 slds-m-bottom_small">
+                    <lightning-input type="date" label="予約日" value={selectedDate} onchange={handleDateChange}></lightning-input>
+                </div>
+
+                <!-- トレーナー検索 -->
+                <div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-2 slds-m-bottom_small">
+                    <lightning-record-picker 
+                        label="トレーナー" 
+                        object-api-name="User" 
+                        value={selectedTrainerId} 
+                        onchange={handleTrainerChange}>
+                    </lightning-record-picker>
+                </div>
+            </div>
+            
+            <div class="slds-m-vertical_medium slds-text-align_center">
+                <lightning-button variant="brand" label="空き枠を検索" onclick={searchSlots} disabled={isSearchDisabled}></lightning-button>
+            </div>
+
+            <!-- 枠一覧表示 -->
+            <template if:true={slots}>
+                <div class="slds-grid slds-wrap slds-m-top_medium slds-border_top slds-border_left">
+                    <template for:each={slots} for:item="slot">
+                        <div key={slot.timeLabel} class="slds-col slds-size_1-of-2 slds-medium-size_1-of-4 slds-border_right slds-border_bottom">
+                            <a href="javascript:void(0);" 
+                               onclick={handleSlotSelect} 
+                               data-time={slot.timeLabel} 
+                               class={slot.styleClass}>
+                                <div class="slds-text-heading_small">{slot.timeLabel}</div>
+                                <div class="slds-text-title_bold">{slot.symbol}</div>
+                            </a>
+                        </div>
+                    </template>
+                </div>
+                <template if:true={isSlotsEmpty}>
+                    <p class="slds-text-color_error slds-p-around_small">選択された条件での空き枠はありません。</p>
+                </template>
+            </template>
+
+            <!-- 部屋選択と確定 -->
+            <template if:true={selectedSlot}>
+                <div class="slds-box slds-m-top_medium slds-theme_default">
+                    <p class="slds-m-bottom_small">選択中の時間: <strong>{selectedSlot.timeLabel}</strong></p>
+                    <lightning-combobox
+                        name="room"
+                        label="利用する部屋"
+                        value={selectedRoomId}
+                        options={roomOptions}
+                        onchange={handleRoomChange}
+                        required>
+                    </lightning-combobox>
+                    <div class="slds-m-top_medium slds-text-align_right">
+                        <lightning-button variant="success" label="予約確定" onclick={confirmReservation} disabled={!selectedRoomId}></lightning-button>
+                    </div>
+                </div>
+            </template>
+        </div>
+    </lightning-card>
+</template>
+
+
+import { LightningElement, api, wire, track } from 'lwc';
+import { getRecord, getFieldValue } from 'lightning/uiRecordApi';
+import { ShowToastEvent } from 'lightning/platformShowToastEvent';
+import ACCOUNT_NAME from '@salesforce/schema/Account.Name';
+import STORE_ID from '@salesforce/schema/Account.Store__c';
+import STORE_NAME from '@salesforce/schema/Account.Store__r.Name';
+import TRAINER_ID from '@salesforce/schema/Account.Trainer__c';
+import getAvailableSlots from '@salesforce/apex/ReservationController.getAvailableSlots';
+import createReservation from '@salesforce/apex/ReservationController.createReservation';
+
+const FIELDS = [ACCOUNT_NAME, STORE_ID, STORE_NAME, TRAINER_ID];
+
+export default class ReservationTable extends LightningElement {
+    @api recordId;
+
+    accountName;
+    storeId;
+    storeName;
+    
+    @track selectedDate;
+    @track selectedTrainerId;
+    @track slots;
+    @track selectedSlot;
+    @track roomOptions = [];
+    @track selectedRoomId;
+
+    connectedCallback() {
+        this.selectedDate = new Date().toISOString().split('T')[0];
+    }
+
+    @wire(getRecord, { recordId: '$recordId', fields: FIELDS })
+    wiredAccount({ error, data }) {
+        if (data) {
+            this.accountName = getFieldValue(data, ACCOUNT_NAME);
+            this.storeId = getFieldValue(data, STORE_ID);
+            this.storeName = getFieldValue(data, STORE_NAME);
+            if (!this.selectedTrainerId) {
+                this.selectedTrainerId = getFieldValue(data, TRAINER_ID);
+            }
+        }
+    }
+
+    get isSearchDisabled() {
+        return !(this.selectedDate && this.selectedTrainerId && this.storeId);
+    }
+
+    get isSlotsEmpty() {
+        return this.slots && this.slots.length === 0;
+    }
+
+    handleDateChange(event) {
+        this.selectedDate = event.target.value;
+        this.resetSelection();
+    }
+
+    handleTrainerChange(event) {
+        this.selectedTrainerId = event.detail.recordId;
+        this.resetSelection();
+    }
+
+    resetSelection() {
+        this.slots = undefined;
+        this.selectedSlot = undefined;
+        this.selectedRoomId = undefined;
+    }
+
+    async searchSlots() {
+        this.selectedSlot = undefined;
+        this.selectedRoomId = undefined;
+
+        try {
+            const result = await getAvailableSlots({
+                trainerId: this.selectedTrainerId,
+                targetDate: this.selectedDate,
+                storeId: this.storeId
+            });
+            
+            this.slots = result.map(slot => ({
+                ...slot,
+                symbol: slot.isAvailable ? '○' : '×',
+                styleClass: slot.isAvailable 
+                    ? 'slds-box slds-box_link slds-text-link_reset slds-show slds-theme_default slds-text-align_center slds-p-around_x-small' 
+                    : 'slds-box slds-show slds-theme_shade slds-text-color_weak slds-text-align_center slds-p-around_x-small'
+            }));
+        } catch (error) {
+            this.showToast('エラー', '枠の取得に失敗しました', 'error');
+        }
+    }
+
+    handleSlotSelect(event) {
+        event.preventDefault();
+        const timeLabel = event.currentTarget.dataset.time;
+        
+        // 選択された枠が利用可能かチェック
+        const clickedSlot = this.slots.find(s => s.timeLabel === timeLabel);
+        if (!clickedSlot || !clickedSlot.isAvailable) return;
+
+        this.selectedSlot = clickedSlot;
+        this.roomOptions = this.selectedSlot.availableRooms;
+        this.selectedRoomId = undefined;
+
+        this.slots = this.slots.map(s => {
+            const isSelected = (s.timeLabel === timeLabel);
+            return {
+                ...s,
+                styleClass: isSelected 
+                    ? 'slds-box slds-show slds-theme_brand slds-text-align_center slds-p-around_x-small' 
+                    : (s.isAvailable 
+                        ? 'slds-box slds-box_link slds-text-link_reset slds-show slds-theme_default slds-text-align_center slds-p-around_x-small' 
+                        : 'slds-box slds-show slds-theme_shade slds-text-color_weak slds-text-align_center slds-p-around_x-small')
+            };
+        });
+    }
+
+    handleRoomChange(event) {
+        this.selectedRoomId = event.detail.value;
+    }
+
+    async confirmReservation() {
+        try {
+            await createReservation({
+                accountId: this.recordId,
+                trainerId: this.selectedTrainerId,
+                roomId: this.selectedRoomId,
+                targetDate: this.selectedDate,
+                startTime: this.selectedSlot.startTime
+            });
+            
+            this.showToast('成功', '予約が確定しました', 'success');
+            this.resetSelection();
+        } catch (error) {
+            this.showToast('エラー', '予約の作成に失敗しました', 'error');
+        }
+    }
+
+    showToast(title, message, variant) {
+        this.dispatchEvent(new ShowToastEvent({ title, message, variant }));
+    }
+}
+
