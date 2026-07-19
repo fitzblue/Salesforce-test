@@ -35,12 +35,27 @@ public with sharing class ReservationController {
         if (settings.isEmpty()) return slots;
         ShiftTimeSetting__mdt setting = settings[0];
 
-        // 4. 空き枠判定
+	String[] startParts = setting.StartTime__c.split(':');
+        String[] endParts = setting.EndTime__c.split(':');
+        
+        Time shiftStart = Time.newInstance(
+            Integer.valueOf(startParts[0]), // 時
+            Integer.valueOf(startParts[1]), // 分
+            0, 0
+        );
+        Time shiftEnd = Time.newInstance(
+            Integer.valueOf(endParts[0]), 
+            Integer.valueOf(endParts[1]), 
+            0, 0
+        );
+
+      // 4. 空き枠判定
         List<Room__c> allRooms = [SELECT Id, Name FROM Room__c WHERE Store__c = :storeId];
         List<Event> existingEvents = [SELECT StartDateTime, EndDateTime, OwnerId, Room__c FROM Event WHERE DAY_ONLY(StartDateTime) = :targetDate];
 
-        Time currentSlotTime = setting.StartTime__c;
-        while (currentSlotTime < setting.EndTime__c) {
+
+        Time currentSlotTime = shiftStart;
+        while (currentSlotTime < shiftEnd) {
             SlotWrapper slot = new SlotWrapper();
             slot.timeLabel = String.valueOf(currentSlotTime).substring(0, 5);
             slot.startTime = currentSlotTime;
