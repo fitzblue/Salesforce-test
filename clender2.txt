@@ -73,10 +73,22 @@ public with sharing class ReservationController {
     }
 
     @AuraEnabled
-    public static void createReservation(Id accountId, Id trainerId, Id roomId, Date targetDate, Time startTime) {
+    public static void createReservation(Id recordId, Id trainerId, Id roomId, Date targetDate, Time startTime) {
         Datetime startDT = Datetime.newInstance(targetDate, startTime);
+        
+        Id whoIdToSet;
+        String sObjName = recordId.getSObjectType().getDescribe().getName();
+        
+        if (sObjName == 'Account') {
+            Account acc = [SELECT PersonContactId FROM Account WHERE Id = :recordId LIMIT 1];
+            whoIdToSet = acc.PersonContactId;
+        } else if (sObjName == 'Lead') {
+            // リードの場合はそのままLeadIdをセット
+            whoIdToSet = recordId;
+        }
+
         insert new Event(
-            WhoId = accountId, 
+            WhoId = whoIdToSet, 
             OwnerId = trainerId, 
             Room__c = roomId, 
             StartDateTime = startDT, 
@@ -84,7 +96,6 @@ public with sharing class ReservationController {
             Subject = 'パーソナルトレーニング'
         );
     }
-}
 
 
 <template>
@@ -92,10 +103,11 @@ public with sharing class ReservationController {
         <div class="slds-p-around_medium">
             
             <div class="slds-grid slds-wrap slds-gutters">
-                <!-- 取引先名・店舗 (Read Only) -->
-                <div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-2 slds-m-bottom_small">
-                    <lightning-input label="会員名" value={accountName} readonly></lightning-input>
-                </div>
+                <!-- 名・店舗 (Read Only) -->
+                
+		<div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-2 slds-m-bottom_small">
+    		<lightning-input label="対象者名" value={customerName} readonly></lightning-input>
+		</div>
                 <div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-2 slds-m-bottom_small">
                     <lightning-input label="所属店舗" value={storeName} readonly></lightning-input>
                 </div>
@@ -163,21 +175,16 @@ public with sharing class ReservationController {
 
 
 import { LightningElement, api, wire, track } from 'lwc';
-import { getRecord, getFieldValue } from 'lightning/uiRecordApi';
+import { getRecord } from 'lightning/uiRecordApi';
 import { ShowToastEvent } from 'lightning/platformShowToastEvent';
-import ACCOUNT_NAME from '@salesforce/schema/Account.Name';
-import STORE_ID from '@salesforce/schema/Account.Store__c';
-import STORE_NAME from '@salesforce/schema/Account.Store__r.Name';
-import TRAINER_ID from '@salesforce/schema/Account.Trainer__c';
 import getAvailableSlots from '@salesforce/apex/ReservationController.getAvailableSlots';
 import createReservation from '@salesforce/apex/ReservationController.createReservation';
 
-const FIELDS = [ACCOUNT_NAME, STORE_ID, STORE_NAME, TRAINER_ID];
-
 export default class ReservationTable extends LightningElement {
     @api recordId;
+    @api objectApiName; // 'Account' または 'Lead' が自動で入る
 
-    accountName;
+    customerName;
     storeId;
     storeName;
     
@@ -192,14 +199,24 @@ export default class ReservationTable extends LightningElement {
         this.selectedDate = new Date().toISOString().split('T')[0];
     }
 
-    @wire(getRecord, { recordId: '$recordId', fields: FIELDS })
-    wiredAccount({ error, data }) {
+    // オブジェクトに応じて動的に取得する項目を定義
+    get dynamicFields() {
+        if (this.objectApiName === 'Lead') {
+            return ['Lead.Name', 'Lead.Store__c', 'Lead.Store__r.Name', 'Lead.Trainer__c'];
+        }
+        return ['Account.Name', 'Account.Store__c', 'Account.Store__r.Name', 'Account.Trainer__c'];
+    }
+
+    @wire(getRecord, { recordId: '$recordId', fields: '$dynamicFields' })
+    wiredRecord({ error, data }) {
         if (data) {
-            this.accountName = getFieldValue(data, ACCOUNT_NAME);
-            this.storeId = getFieldValue(data, STORE_ID);
-            this.storeName = getFieldValue(data, STORE_NAME);
+            // 両オブジェクトでAPI名が共通のため、フィールド名で直接アクセス
+            this.customerName = data.fields.Name?.value;
+            this.storeId = data.fields.Store__c?.value;
+            this.storeName = data.fields.Store__r?.value?.fields?.Name?.value;
+            
             if (!this.selectedTrainerId) {
-                this.selectedTrainerId = getFieldValue(data, TRAINER_ID);
+                this.selectedTrainerId = data.fields.Trainer__c?.value;
             }
         }
     }
@@ -255,7 +272,6 @@ export default class ReservationTable extends LightningElement {
         event.preventDefault();
         const timeLabel = event.currentTarget.dataset.time;
         
-        // 選択された枠が利用可能かチェック
         const clickedSlot = this.slots.find(s => s.timeLabel === timeLabel);
         if (!clickedSlot || !clickedSlot.isAvailable) return;
 
@@ -282,8 +298,9 @@ export default class ReservationTable extends LightningElement {
 
     async confirmReservation() {
         try {
+            // Apex側でAccount/Leadを判定するため、recordIdをそのまま渡す
             await createReservation({
-                accountId: this.recordId,
+                recordId: this.recordId,
                 trainerId: this.selectedTrainerId,
                 roomId: this.selectedRoomId,
                 targetDate: this.selectedDate,
@@ -302,3 +319,19 @@ export default class ReservationTable extends LightningElement {
     }
 }
 
+<?xml version="1.0" encoding="UTF-8"?>
+<LightningComponentBundle xmlns="http://soap.sforce.com/2006/04/metadata">
+    <apiVersion>60.0</apiVersion>
+    <isExposed>true</isExposed>
+    <targets>
+        <target>lightning__RecordPage</target>
+    </targets>
+    <targetConfigs>
+        <targetConfig targets="lightning__RecordPage">
+            <objects>
+                <object>Account</object>
+                <object>Lead</object>
+            </objects>
+        </targetConfig>
+    </targetConfigs>
+</LightningComponentBundle>
