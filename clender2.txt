@@ -1,334 +1,168 @@
-public with sharing class ReservationController {
-
-    // LWCに返す枠情報のラッパークラス
-    public class SlotWrapper {
-        @AuraEnabled public String timeLabel { get; set; }
-        @AuraEnabled public Time startTime { get; set; }
-        @AuraEnabled public Boolean isAvailable { get; set; }
-        @AuraEnabled public List<Map<String, String>> availableRooms { get; set; }
-    }
-
-    // ==========================================
-    // 予約枠の検索処理
-    // ==========================================
-    @AuraEnabled
-    public static List<SlotWrapper> getAvailableSlots(Id trainerId, String targetDateStr, Id storeId) {
-        // ① LWCから文字列で受け取り、Apex側でパシッと日付型に変換（タイムゾーンずれ防止）
-        Date targetDate = Date.valueOf(targetDateStr);
-        List<SlotWrapper> slots = new List<SlotWrapper>();
-        
-        // ② 曜日判定（強制的に英語ロケールで取得し、日本語環境でも確実に判定）
-        Datetime dt = Datetime.newInstance(targetDate, Time.newInstance(0, 0, 0, 0));
-        String dayOfWeek = dt.format('E', 'en_US'); 
-
-        // ③ 祝日判定（日本の祝日カレンダーを利用）
-        Boolean isHoliday = false;
-        List<Calendar> pubCalendars = [SELECT Id FROM Calendar WHERE Name = '日本の祝日' LIMIT 1];
-        if (!pubCalendars.isEmpty()) {
-            Integer holidayCount = [SELECT COUNT() FROM Event WHERE OwnerId = :pubCalendars[0].Id AND DAY_ONLY(StartDateTime) = :targetDate];
-            if (holidayCount > 0) isHoliday = true;
-        }
-
-        // ④ 曜日タイプ（平日 or 土日祝）を決定
-        String dayType = (dayOfWeek == 'Sat' || dayOfWeek == 'Sun' || isHoliday) ? '土日祝' : '平日';
-        
-        // ⑤ シフトの取得とチェック（★エラー特定用トラップ）
-        List<Shift__c> shifts = [SELECT Type__c FROM Shift__c WHERE Staff__c = :trainerId AND Date__c = :targetDate LIMIT 1];
-        if (shifts.isEmpty()) {
-            throw new AuraHandledException('【原因1】' + targetDateStr + ' のシフトが登録されていません。');
-        }
-        if (shifts[0].Type__c == '休み') {
-            throw new AuraHandledException('【原因1-B】この日は「休み」シフトのため枠を作成できません。');
-        }
-
-        // ⑥ カスタムメタデータから営業時間を取得（★エラー特定用トラップ）
-        List<ShiftTimeSetting__mdt> settings = [
-            SELECT StartTime__c, EndTime__c 
-            FROM ShiftTimeSetting__mdt 
-            WHERE DayType__c = :dayType AND ShiftType__c = :shifts[0].Type__c 
-            LIMIT 1
-        ];
-        if (settings.isEmpty()) {
-            throw new AuraHandledException('【原因2】メタデータ(営業時間)が未設定です。(条件: ' + dayType + ' / ' + shifts[0].Type__c + ')');
-        }
-        
-        ShiftTimeSetting__mdt setting = settings[0];
-
-        // テキスト("HH:mm") を Time型 に変換
-        String[] startParts = setting.StartTime__c.split(':');
-        String[] endParts = setting.EndTime__c.split(':');
-        
-        Time shiftStart = Time.newInstance(Integer.valueOf(startParts[0]), Integer.valueOf(startParts[1]), 0, 0);
-        Time shiftEnd = Time.newInstance(Integer.valueOf(endParts[0]), Integer.valueOf(endParts[1]), 0, 0);
-
-        // ⑦ 部屋と既存の予定（Event）を取得
-        List<Room__c> allRooms = [SELECT Id, Name FROM Room__c WHERE Store__c = :storeId];
-        List<Event> existingEvents = [SELECT StartDateTime, EndDateTime, OwnerId, Room__c FROM Event WHERE DAY_ONLY(StartDateTime) = :targetDate];
-
-        // ⑧ 空き枠生成ループ
-        Time currentSlotTime = shiftStart;
-        while (currentSlotTime < shiftEnd) {
-            SlotWrapper slot = new SlotWrapper();
-            slot.timeLabel = String.valueOf(currentSlotTime).substring(0, 5); // HTMLにはこの安全な文字列を渡す
-            slot.startTime = currentSlotTime;
-            slot.availableRooms = new List<Map<String, String>>();
-            
-            // 50分枠として計算
-            Datetime sDt = Datetime.newInstance(targetDate, currentSlotTime);
-            Datetime eDt = sDt.addMinutes(50);
-            
-            Boolean trainerBooked = false;
-            Set<Id> bookedRoomIds = new Set<Id>();
-            
-            // 既存予定との重複チェック
-            for (Event ev : existingEvents) {
-                if (ev.StartDateTime < eDt && ev.EndDateTime > sDt) {
-                    if (ev.OwnerId == trainerId) trainerBooked = true; // トレーナーが埋まっている
-                    if (ev.Room__c != null) bookedRoomIds.add(ev.Room__c); // 部屋が埋まっている
-                }
-            }
-            
-            // 空いている部屋をリストアップ
-            for (Room__c r : allRooms) {
-                if (!bookedRoomIds.contains(r.Id)) {
-                    slot.availableRooms.add(new Map<String, String>{'label' => r.Name, 'value' => r.Id});
-                }
-            }
-            
-            // トレーナーが空いていて、かつ空き部屋が1つ以上あれば予約可能
-            slot.isAvailable = !trainerBooked && !slot.availableRooms.isEmpty();
-            slots.add(slot);
-            
-            // 1時間進める
-            currentSlotTime = currentSlotTime.addMinutes(60);
-        }
-        
-        return slots;
-    }
-
-    // ==========================================
-    // 予約の確定（Event作成）処理
-    // ==========================================
-    @AuraEnabled
-    public static void createReservation(Id recordId, Id trainerId, Id roomId, String targetDateStr, Time startTime) {
-        // 文字列から日付型へ変換
-        Date targetDate = Date.valueOf(targetDateStr);
-        
-        // 50分間の予約として作成
-        Datetime startDt = Datetime.newInstance(targetDate, startTime);
-        Datetime endDt = startDt.addMinutes(50);
-        
-        Event newEvent = new Event();
-        newEvent.Subject = 'トレーニング予約';
-        newEvent.OwnerId = trainerId; // トレーナーの予定として登録
-        newEvent.StartDateTime = startDt;
-        newEvent.EndDateTime = endDt;
-        newEvent.Room__c = roomId;    // 部屋との紐付け（※ここが型エラーの元になりやすい）
-        
-        // 対象者（リードか取引先）との紐付け
-        if (recordId.getSobjectType().getDescribe().getName() == 'Lead') {
-            newEvent.WhoId = recordId;
-        } else if (recordId.getSobjectType().getDescribe().getName() == 'Account') {
-            newEvent.WhatId = recordId;
-        }
-        
-        insert newEvent;
-    }
-}
-import { LightningElement, api, wire, track } from 'lwc';
-import { getRecord, getFieldValue } from 'lightning/uiRecordApi'; 
-import { ShowToastEvent } from 'lightning/platformShowToastEvent';
-import getAvailableSlots from '@salesforce/apex/ReservationController.getAvailableSlots';
-import createReservation from '@salesforce/apex/ReservationController.createReservation';
-
-export default class ReservationTable extends LightningElement {
-    @api recordId;
-    @api objectApiName;
-
-    customerName;
-    storeId;
-    storeName;
+<template>
+    <div class="slds-m-bottom_medium">
+        <lightning-button label="PDFダウンロード" onclick={generatePdf} variant="brand"></lightning-button>
+    </div>
     
-    @track selectedDate;
-    @track selectedTrainerId;
-    @track slots;
-    @track selectedSlot;
-    @track roomOptions = [];
-    @track selectedRoomId;
 
-    connectedCallback() {
-        // toISOStringによる日本時間朝9時までの「前日判定バグ」を回避する安全な日付生成
-        const today = new Date();
-        const year = today.getFullYear();
-        const month = String(today.getMonth() + 1).padStart(2, '0');
-        const day = String(today.getDate()).padStart(2, '0');
-        this.selectedDate = `${year}-${month}-${day}`;
-    }
-
-    // LWCのUI API制約と個人取引先に対応したフィールド定義
-    get dynamicFields() {
-        if (!this.objectApiName) return undefined; 
+    <div lwc:ref="pdfTarget" style="padding: 30px; background-color: white; width: 210mm;">
         
-        if (this.objectApiName === 'Lead') {
-            return ['Lead.Name', 'Lead.Store__c', 'Lead.Store__r.Name', 'Lead.Trainer__c'];
-        }
+        <h1 class="slds-text-heading_large slds-m-bottom_large">総合レポート</h1>
+
+        <!-- 画面フロー -->
+        <div class="slds-box slds-m-bottom_large">
+            <h2 class="slds-text-heading_small slds-m-bottom_medium">データ情報（フロー）</h2>
+            
+            <!-- フローの呼び出し -->
+            <lightning-flow
+                flow-api-name="Desplay_Data_Flow"
+                flow-input-variables={flowInputVariables}
+                onstatuschange={handleFlowStatusChange}>
+            </lightning-flow>
+        </div>
+
+        <!-- レポートグラフ -->
+        <div class="slds-box" style="background-color: #f9f9f9;">
+            <h2 class="slds-text-heading_small slds-m-bottom_medium">関連データ集計グラフ</h2>
+            
+            <div style="position: relative; height: 300px; width: 100%;">
+                <canvas lwc:ref="myChart"></canvas>
+            </div>
+        </div>
+
+    </div>
+    </template>
+
+import { LightningElement, api } from 'lwc';
+import { loadScript } from 'lightning/platformResourceLoader';
+import HTML2PDF from '@salesforce/resourceUrl/html2pdf';
+import CHART_JS from '@salesforce/resourceUrl/chartjs';
+import getFilteredReportData from '@salesforce/apex/ReportChartController.getFilteredReportData';
+
+export default class PdfAndFlowGenerator extends LightningElement {
+    @api recordId; 
+    
+    isLibLoaded = false;
+    chartInstance;
+
+   
+    get flowInputVariables() {
         return [
-            'Account.Name', 'Account.LastName', 'Account.FirstName', 
-            'Account.Store__c', 'Account.Store__r.Name', 'Account.Trainer__c'
+            {
+                name: 'recordId',
+                type: 'String',
+                value: this.recordId
+            }
         ];
     }
 
-    @wire(getRecord, { recordId: '$recordId', fields: '$dynamicFields' })
-    wiredRecord({ error, data }) {
-        if (data) {
-            // 対象者名（getFieldValueで取れない場合は生データから直接繋げる）
-            const nameValue = getFieldValue(data, `${this.objectApiName}.Name`) || data.fields.Name?.value;
-            if (nameValue) {
-                this.customerName = nameValue;
-            } else if (this.objectApiName === 'Account') {
-                const lastName = getFieldValue(data, 'Account.LastName') || data.fields.LastName?.value || '';
-                const firstName = getFieldValue(data, 'Account.FirstName') || data.fields.FirstName?.value || '';
-                this.customerName = `${lastName} ${firstName}`.trim();
-            }
+    renderedCallback() {
+        if (this.isLibLoaded) return;
+        this.isLibLoaded = true;
 
-            // 所属店舗とトレーナー情報
-            this.storeId = getFieldValue(data, `${this.objectApiName}.Store__c`) || data.fields.Store__c?.value;
-            this.storeName = getFieldValue(data, `${this.objectApiName}.Store__r.Name`) || data.fields.Store__r?.value?.fields?.Name?.value;
-            
-            if (!this.selectedTrainerId) {
-                this.selectedTrainerId = getFieldValue(data, `${this.objectApiName}.Trainer__c`) || data.fields.Trainer__c?.value;
-            }
-        } else if (error) {
-            console.error('レコード取得エラー:', error);
-        }
-    }
-
-    // ボタンの無効化（Trueならボタンが押せなくなる）
-    get isSearchDisabled() {
-        return !(this.selectedDate && this.selectedTrainerId && this.storeId);
-    }
-    get isReservationDisabled() {
-        return !(this.selectedSlot && this.selectedRoomId);
-    }
-
-    handleDateChange(event) {
-        this.selectedDate = event.target.value;
-        this.resetSelection();
-    }
-    handleTrainerChange(event) {
-        this.selectedTrainerId = event.detail.recordId;
-        this.resetSelection();
-    }
-    handleRoomChange(event) {
-        this.selectedRoomId = event.detail.value;
-    }
-
-    resetSelection() {
-        this.slots = undefined;
-        this.selectedSlot = undefined;
-        this.selectedRoomId = undefined;
-    }
-
-    // ==========================================
-    // 枠の検索処理
-    // ==========================================
-    async searchSlots() {
-        this.selectedSlot = undefined;
-        this.selectedRoomId = undefined;
-
-        try {
-            const result = await getAvailableSlots({
-                trainerId: this.selectedTrainerId,
-                targetDateStr: this.selectedDate,
-                storeId: this.storeId
-            });
-            
-            // ★エラー特定用トラップ（全枠埋まっていた場合）
-            if (result.length === 0) {
-                 this.showToast('情報', '【原因3】この日は既存の予約等で全枠が埋まっています。', 'info');
-                 this.slots = [];
-                 return;
-            }
-
-            this.slots = result.map(slot => ({
-                ...slot,
-                symbol: slot.isAvailable ? '○' : '×',
-                styleClass: slot.isAvailable 
-                    ? 'slds-box slds-box_link slds-text-link_reset slds-show slds-theme_default slds-text-align_center slds-p-around_x-small' 
-                    : 'slds-box slds-show slds-theme_shade slds-text-color_weak slds-text-align_center slds-p-around_x-small'
-            }));
-        } catch (error) {
-            // ApexのAuraHandledExceptionで投げられたメッセージを表示する
-            const errorMessage = error.body ? error.body.message : '枠の取得に失敗しました';
-            this.showToast('検索ストップ', errorMessage, 'warning');
-            
-            this.slots = undefined; // 枠を空にする
-        }
-    }
-
-    // ==========================================
-    // スロット（時間枠）の選択処理
-    // ==========================================
-    handleSlotSelect(event) {
-        event.preventDefault();
-        const timeLabel = event.currentTarget.dataset.time;
-        
-        const clickedSlot = this.slots.find(s => s.timeLabel === timeLabel);
-        if (!clickedSlot || !clickedSlot.isAvailable) return;
-
-        this.selectedSlot = clickedSlot;
-        this.roomOptions = this.selectedSlot.availableRooms;
-        this.selectedRoomId = undefined;
-
-        this.slots = this.slots.map(s => {
-            const isSelected = (s.timeLabel === timeLabel);
-            return {
-                ...s,
-                styleClass: isSelected 
-                    ? 'slds-box slds-show slds-theme_brand slds-text-align_center slds-p-around_x-small' 
-                    : (s.isAvailable 
-                        ? 'slds-box slds-box_link slds-text-link_reset slds-show slds-theme_default slds-text-align_center slds-p-around_x-small' 
-                        : 'slds-box slds-show slds-theme_shade slds-text-color_weak slds-text-align_center slds-p-around_x-small')
-            };
+        Promise.all([
+            loadScript(this, HTML2PDF),
+            loadScript(this, CHART_JS)
+        ])
+        .then(() => {
+            this.fetchDataAndRenderChart();
+        })
+        .catch(error => {
+            console.error('ライブラリ読み込みエラー', error);
         });
     }
 
-    // ==========================================
-    // 予約の保存処理
-    // ==========================================
-    async confirmReservation() {
-        try {
-            await createReservation({
-                recordId: this.recordId,
-                trainerId: this.selectedTrainerId,
-                roomId: this.selectedRoomId,
-                targetDateStr: this.selectedDate,
-                startTime: this.selectedSlot.startTime
+    fetchDataAndRenderChart() {
+        if (!this.recordId) return;
+
+        getFilteredReportData({ recordId: this.recordId })
+            .then(result => {
+                this.renderChart(result.labels, result.data);
+            })
+            .catch(error => {
+                console.error('Apexレポート取得エラー', error);
             });
-            
-            this.showToast('成功', '予約が確定しました', 'success');
-            
-            // 予約が成功したら枠を再検索して最新の状態にする
-            await this.searchSlots(); 
-            
-        } catch (error) {
-            // 詳細なDMLエラーを抽出して画面に強制表示
-            let errorMsg = error.body?.message || '不明なエラー';
-            if (error.body?.output?.fieldErrors) {
-                errorMsg = JSON.stringify(error.body.output.fieldErrors);
-            } else if (error.body?.output?.errors) {
-                errorMsg = JSON.stringify(error.body.output.errors);
-            } else if (error.body?.pageErrors && error.body.pageErrors.length > 0) {
-                errorMsg = error.body.pageErrors[0].message;
-            }
-            alert('🚨【保存エラー詳細】\n' + errorMsg);
-            
-            this.showToast('エラー', '予約の作成に失敗しました', 'error');
-            console.error('フルエラーログ:', JSON.parse(JSON.stringify(error)));
-        }
     }
 
-    showToast(title, message, variant) {
-        this.dispatchEvent(new ShowToastEvent({ title, message, variant }));
+    renderChart(labels, dataValues) {
+        const canvas = this.refs.myChart;
+        const ctx = canvas.getContext('2d');
+        
+        this.chartInstance = new window.Chart(ctx, {
+            type: 'bar', 
+            data: {
+                labels: labels, 
+                datasets: [{
+                    label: 'レコード件数',
+                    data: dataValues, 
+                    backgroundColor: '#0176D3'
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false
+            }
+        });
+    }
+
+    generatePdf() {
+        const targetElement = this.refs.pdfTarget;
+        const opt = {
+            margin:       10,
+            filename:     'Report_and_Flow.pdf',
+            image:        { type: 'jpeg', quality: 0.98 },
+            html2canvas:  { scale: 2, useCORS: true },
+            jsPDF:        { unit: 'mm', format: 'a4', orientation: 'portrait' },
+            pagebreak:    { mode: 'avoid-all' }
+        };
+        window.html2pdf().set(opt).from(targetElement).save();
+    }
+    
+    handleFlowStatusChange(event) {
+        if (event.detail.status === 'FINISHED') {
+            console.log('フローowari');
+        }
+    }
+}
+
+
+public with sharing class ReportChartController {
+    
+    @AuraEnabled
+    public static Map<String, Object> getFilteredReportData(Id recordId) {
+        Report rep = [SELECT Id FROM Report WHERE DeveloperName = 'new_report_yPj' LIMIT 1];
+        
+        Reports.ReportDescribeResult describe = Reports.ReportManager.describeReport(rep.Id);
+        Reports.ReportMetadata metadata = describe.getReportMetadata();
+        
+        List<Reports.ReportFilter> filters = metadata.getReportFilters();
+        Reports.ReportFilter newFilter = new Reports.ReportFilter();
+        
+ 
+        newFilter.setColumn('ACCOUNT_ID'); 
+        newFilter.setOperator('equals');
+        newFilter.setValue((String)recordId);
+        
+        filters.add(newFilter);
+        metadata.setReportFilters(filters);
+        
+        Reports.ReportResults results = Reports.ReportManager.runReport(rep.Id, metadata, true);
+        
+        List<String> labels = new List<String>();
+        List<Decimal> dataValues = new List<Decimal>();
+        
+        Reports.Dimension dim = results.getGroupingsDown();
+        for (Reports.GroupingValue gVal : dim.getGroupings()) {
+            labels.add(gVal.getLabel()); 
+            String factMapKey = gVal.getKey() + '!T';
+            Reports.ReportFactWithDetails factDetails = (Reports.ReportFactWithDetails)results.getFactMap().get(factMapKey);
+            Reports.SummaryValue sumVal = factDetails.getAggregates()[0];
+            dataValues.add((Decimal)sumVal.getValue()); 
+        }
+        
+        Map<String, Object> chartData = new Map<String, Object>();
+        chartData.put('labels', labels);
+        chartData.put('data', dataValues);
+        
+        return chartData;
     }
 }
